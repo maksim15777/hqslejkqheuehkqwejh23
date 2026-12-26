@@ -14,13 +14,16 @@
 #      ошибками "Failed to connect to the bus").
 #   5. Создаёт команду-обёртку `chromium-console`, которая запускает браузер
 #      на виртуальном дисплее с нужными флагами для сервера.
+#   6. Ставит noVNC + x11vnc + websockify и команду `chromium-vnc` для
+#      удалённого доступа к окну браузера через веб (http://VPS:6080/vnc.html).
 #
 # Использование:
 #   sudo bash setup-chromium-vps.sh
 #
 # После установки:
-#   chromium-console https://example.com        # запуск с виртуальным дисплеем
 #   chromium-console --headless --dump-dom https://example.com   # headless
+#   chromium-console https://example.com        # на виртуальном дисплее (без GUI-доступа)
+#   chromium-vnc https://example.com            # веб-доступ к окну через noVNC
 # ----------------------------------------------------------
 set -euo pipefail
 
@@ -80,7 +83,8 @@ install_pkgs() {
                 libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
                 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
                 libxrandr2 libgbm1 libasound2 libpango-1.0-0 \
-                libcairo2 dbus-x11 ca-certificates
+                libcairo2 dbus-x11 ca-certificates \
+                x11vnc python3 python3-pip curl
             ;;
         rhel)
             if command -v dnf >/dev/null 2>&1; then PM=dnf; else PM=yum; fi
@@ -91,7 +95,8 @@ install_pkgs() {
                 liberation-fonts dejavu-sans-fonts google-noto-emoji-fonts \
                 nss atk cups-libs libdrm libxkbcommon libXcomposite libXdamage \
                 libXfixes libXrandr mesa-libgbm alsa-lib pango cairo \
-                dbus-x11 ca-certificates
+                dbus-x11 ca-certificates \
+                x11vnc python3 python3-pip curl
             ;;
         fedora)
             dnf install -y \
@@ -100,7 +105,8 @@ install_pkgs() {
                 liberation-fonts dejavu-sans-fonts google-noto-emoji-fonts \
                 nss atk cups-libs libdrm libxkbcommon libXcomposite libXdamage \
                 libXfixes libXrandr mesa-libgbm alsa-lib pango cairo \
-                dbus-x11 ca-certificates
+                dbus-x11 ca-certificates \
+                x11vnc python3 python3-pip curl
             ;;
         alpine)
             apk update
@@ -110,7 +116,8 @@ install_pkgs() {
                 font-noto font-dejavu font-liberation \
                 nss freetype harfbuzz ttf-freefont \
                 cups-libs mesa-dri-gallium mesa-gbm \
-                dbus dbus-x11
+                dbus dbus-x11 \
+                x11vnc python3 py3-pip curl
             ;;
         arch)
             pacman -Syu --noconfirm --needed \
@@ -119,12 +126,65 @@ install_pkgs() {
                 ttf-liberation ttf-dejavu noto-fonts-emoji \
                 nss atk cups libdrm libxkbcommon libxcomposite libxdamage \
                 libxfixes libxrandr mesa libglvnd alsa-lib pango cairo \
-                dbus ca-certificates
+                dbus ca-certificates \
+                x11vnc python python-pip curl
             ;;
         *)
             die "Дистрибутив '$DISTRO' не поддерживается. Установите chromium и xvfb вручную."
             ;;
     esac
+}
+
+# ---------------------- Установка noVNC + websockify ----------------------
+NOVNC_DIR="/opt/novnc"
+
+install_novnc() {
+    # websockify через pip (есть не во всех дистрибутивах в пакетах)
+    if ! command -v websockify >/dev/null 2>&1; then
+        log "Установка websockify через pip..."
+        case "$FAMILY" in
+            alpine)
+                # Alpine: нужны build-base для сборки wheel
+                apk add --no-cache build-base python3-dev 2>/dev/null || true
+                pip3 install --break-system-packages websockify 2>/dev/null || \
+                pip3 install websockify 2>/dev/null || true
+                ;;
+            debian)
+                pip3 install --break-system-packages websockify 2>/dev/null || \
+                pip3 install websockify 2>/dev/null || true
+                ;;
+            *)
+                pip3 install websockify 2>/dev/null || true
+                ;;
+        esac
+    fi
+
+    # noVNC — клонируем release-архив (не требует git, качаем tarball)
+    if [ ! -d "$NOVNC_DIR" ] || [ ! -f "$NOVNC_DIR/vnc.html" ]; then
+        log "Установка noVNC в $NOVNC_DIR ..."
+        mkdir -p "$NOVNC_DIR"
+        local tmpdir
+        tmpdir="$(mktemp -d)"
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL https://github.com/novnc/noVNC/archive/refs/tags/v1.11.0.tar.gz \
+                 -o "$tmpdir/novnc.tar.gz" 2>/dev/null
+        else
+            wget -qO "$tmpdir/novnc.tar.gz" \
+                 https://github.com/novnc/noVNC/archive/refs/tags/v1.11.0.tar.gz 2>/dev/null
+        fi
+        if [ -s "$tmpdir/novnc.tar.gz" ]; then
+            tar -xzf "$tmpdir/novnc.tar.gz" -C "$tmpdir"
+            cp -a "$tmpdir"/noVNC-*/. "$NOVNC_DIR/"
+            # делаем vnc.html стартовой страницей
+            [ -f "$NOVNC_DIR/vnc.html" ] && cp "$NOVNC_DIR/vnc.html" "$NOVNC_DIR/index.html" 2>/dev/null || true
+            log "noVNC установлен в $NOVNC_DIR"
+        else
+            warn "Не удалось скачать noVNC (нет сети?). chromium-vnc будет недоступен."
+        fi
+        rm -rf "$tmpdir"
+    else
+        log "noVNC уже установлен в $NOVNC_DIR"
+    fi
 }
 
 # ---------------------- Поиск бинарника chromium ----------------------
@@ -357,6 +417,146 @@ EOF
     chmod +x "$WRAPPER"
 }
 
+# ---------------------- Обёртка chromium-vnc (noVNC веб-доступ) ----------------------
+VNC_WRAPPER="/usr/local/bin/chromium-vnc"
+
+install_vnc_wrapper() {
+    local chrome_bin="$1"
+    [ -d "$NOVNC_DIR" ] && [ -f "$NOVNC_DIR/vnc.html" ] || { warn "noVNC не установлен — chromium-vnc не создаётся."; return 0; }
+    command -v x11vnc >/dev/null 2>&1 || { warn "x11vnc не установлен — chromium-vnc не создаётся."; return 0; }
+    command -v websockify >/dev/null 2>&1 || { warn "websockify не установлен — chromium-vnc не создаётся."; return 0; }
+
+    log "Создание обёртки ${C_C}${VNC_WRAPPER}${C_N}"
+
+    cat > "$VNC_WRAPPER" <<EOF
+#!/usr/bin/env bash
+# chromium-vnc — запуск Chromium на виртуальном дисплее с веб-доступом через noVNC.
+# Вы запускаете: chromium-vnc https://example.com
+# В ответ получаете URL вида http://ВАШ-VPS:6080/vnc.html — открываете в браузере
+# и видите/управляете Chromium удалённо.
+#
+# Опции:
+#   --port 6080     порт веб-интерфейса noVNC (по умолчанию 6080)
+#   --size 1280x800 размер виртуального экрана (по умолчанию 1280x800)
+#   --vnc-pass "секрет"  пароль VNC (по умолчанию без пароля, доступ только локальный)
+
+CHROME="${chrome_bin}"
+NOVNC_DIR="${NOVNC_DIR}"
+LOGFILE="\${CHROMIUM_VNC_LOG:-/tmp/chromium-vnc.log}"
+WEB_PORT=6080
+SCREEN_SIZE="1280x800"
+VNC_PASS=""
+URLS=()
+
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        --port) WEB_PORT="\$2"; shift 2;;
+        --size) SCREEN_SIZE="\$2"; shift 2;;
+        --vnc-pass) VNC_PASS="\$2"; shift 2;;
+        *) URLS+=("\$1"); shift;;
+    esac
+done
+
+if [ \${#URLS[@]} -eq 0 ]; then
+    echo "Использование: chromium-vnc [--port 6080] [--size 1280x800] [--vnc-pass SECRET] URL [URL...]"
+    echo "Пример:       chromium-vnc https://example.com"
+    exit 1
+fi
+
+# --- dbus сессионная шина ---
+if [ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -f /run/chromium-dbus/session_bus_address ]; then
+    export DBUS_SESSION_BUS_ADDRESS="\$(cat /run/chromium-dbus/session_bus_address 2>/dev/null)"
+fi
+if [ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+    # обернём весь запуск в dbus-run-session позже, если шины нет
+    DBUS_WRAP="dbus-run-session"
+else
+    DBUS_WRAP=""
+fi
+
+# --- Виртуальный дисплей ---
+DISPLAY_NUM=""
+for d in 99 98 97 96 95 94 93 92 91 90; do
+    if ! [ -e /tmp/.X\$d-lock ]; then
+        DISPLAY_NUM=\$d; break
+    fi
+done
+DISPLAY_NUM="\${DISPLAY_NUM:-99}"
+export DISPLAY=":\$DISPLAY_NUM"
+
+XVFB_PID=""
+VNC_PID=""
+WS_PID=""
+
+cleanup() {
+    [ -n "\$WS_PID" ]  && kill "\$WS_PID"  2>/dev/null || true
+    [ -n "\$VNC_PID" ] && kill "\$VNC_PID" 2>/dev/null || true
+    [ -n "\$XVFB_PID" ] && kill "\$XVFB_PID" 2>/dev/null || true
+    wait 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+: > "\$LOGFILE"
+
+log2() { printf '[chromium-vnc] %s\n' "\$*"; }
+
+log2 "Запуск Xvfb на \$DISPLAY (\$SCREEN_SIZE)..."
+Xvfb "\$DISPLAY" -screen 0 "\${SCREEN_SIZE}x24" -ac +extension RANDR >>"\$LOGFILE" 2>&1 &
+XVFB_PID=\$!
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    [ -e /tmp/.X\$DISPLAY_NUM-lock ] && break
+    sleep 0.2
+done
+
+log2 "Запуск x11vnc (дисплей \$DISPLAY)..."
+VNC_ARGS=(-display "\$DISPLAY" -rfbport 5900 -forever -shared -bg -o "\$LOGFILE")
+if [ -n "\$VNC_PASS" ]; then
+    x11vnc -storepasswd "\$VNC_PASS" /tmp/chromium-vnc.pass 2>/dev/null
+    VNC_ARGS+=(-rfbauth /tmp/chromium-vnc.pass)
+else
+    VNC_ARGS+=(-nopw)
+fi
+x11vnc "\${VNC_ARGS[@]}" >>"\$LOGFILE" 2>&1
+sleep 0.5
+
+log2 "Запуск websockify (noVNC) на порту \$WEB_PORT..."
+websockify --web "\$NOVNC_DIR" "\$WEB_PORT" localhost:5900 >>"\$LOGFILE" 2>&1 &
+WS_PID=\$!
+sleep 0.5
+
+# Узнаём внешний IP для подсказки
+EXT_IP="\$(curl -fsSL ifconfig.me 2>/dev/null || hostname -I 2>/dev/null | awk '{print \$1}')"
+[ -z "\$EXT_IP" ] && EXT_IP="ВАШ-VPS-IP"
+
+echo
+log2 "Готово. Откройте в браузере:"
+echo "      ${C_C}http://\$EXT_IP:\$WEB_PORT/vnc.html${C_N}"
+echo
+log2 "Chromium откроется с URL: \${URLS[*]}"
+[ -n "\$VNC_PASS" ] && log2 "Пароль VNC: \$VNC_PASS"
+log2 "Логи: \$LOGFILE"
+log2 "Остановить: Ctrl+C"
+echo
+
+SERVER_FLAGS=(
+    --no-sandbox --disable-gpu --disable-dev-shm-usage --disable-software-rasterizer
+    --disable-features=DefaultOSPasswordStorage --password-store=basic
+    --disable-extensions --disable-background-networking --disable-sync
+    --disable-translate --disable-default-apps --no-first-run --disable-breakpad
+)
+
+if [ -n "\$DBUS_WRAP" ]; then
+    \$DBUS_WRAP "\$CHROME" "\${SERVER_FLAGS[@]}" "\${URLS[@]}" >>"\$LOGFILE" 2>&1
+else
+    "\$CHROME" "\${SERVER_FLAGS[@]}" "\${URLS[@]}" >>"\$LOGFILE" 2>&1
+fi
+rc=\$?
+log2 "Chromium завершился (код \$rc). Останавливаю VNC/websockify."
+exit \$rc
+EOF
+    chmod +x "$VNC_WRAPPER"
+}
+
 # ---------------------- Main ----------------------
 main() {
     log "Установка зависимостей и Chromium..."
@@ -369,12 +569,17 @@ main() {
 
     install_wrapper "$CHROME_BIN"
 
+    log "Установка noVNC для удалённого доступа к окну браузера..."
+    install_novnc
+    install_vnc_wrapper "$CHROME_BIN"
+
     echo
     log "${C_G}Готово!${C_N} Chromium установлен и готов к запуску из консоли."
     echo
-    printf "  ${C_C}chromium-console https://example.com${C_N}\n"
     printf "  ${C_C}chromium-console --headless --dump-dom https://example.com${C_N}\n"
     printf "  ${C_C}chromium-console --headless --screenshot=/tmp/shot.png --window-size=1280,800 https://example.com${C_N}\n"
+    printf "  ${C_C}chromium-console https://example.com${C_N}  (на виртуальном дисплее)\n"
+    printf "  ${C_C}chromium-vnc https://example.com${C_N}  (веб-доступ к окну через noVNC)\n"
     printf "  ${C_C}chromium-console --verbose https://example.com${C_N}   (показывать stderr Chromium)\n"
     echo
     printf "  Версия: "; "$CHROME_BIN" --version 2>/dev/null || true
