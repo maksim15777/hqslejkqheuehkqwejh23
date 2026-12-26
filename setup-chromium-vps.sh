@@ -25,8 +25,10 @@
 set -euo pipefail
 
 # ---------------------- Цвета ----------------------
+# Используем ANSI-C quoting $'...', чтобы переменные содержали реальные
+# ESC-байты (работают и в форматной строке printf, и в аргументах %s).
 if [ -t 1 ]; then
-    C_G='\033[0;32m'; C_R='\033[0;31m'; C_Y='\033[1;33m'; C_C='\033[0;36m'; C_N='\033[0m'
+    C_G=$'\033[0;32m'; C_R=$'\033[0;31m'; C_Y=$'\033[1;33m'; C_C=$'\033[0;36m'; C_N=$'\033[0m'
 else
     C_G=''; C_R=''; C_Y=''; C_C=''; C_N=''
 fi
@@ -326,11 +328,27 @@ if [ "\$NEEDS_XVFB" -eq 1 ]; then
 fi
 
 # Шум Chromium (dbus и пр.) отправляем в лог; stdout браузера — в консоль.
+# Если доступен dbus-run-session — оборачиваем запуск в него: это создаёт
+# полноценную сессионную шину на лету (решает "Could not parse server address"
+# на Alpine, где dbus-launch капризничает).
+RUNNER=""
+if command -v dbus-run-session >/dev/null 2>&1 && [ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    RUNNER="dbus-run-session"
+fi
+
 if [ "\$VERBOSE" -eq 1 ]; then
-    "\$CHROME" "\${SERVER_FLAGS[@]}" "\$@"
+    if [ -n "\$RUNNER" ]; then
+        \$RUNNER "\$CHROME" "\${SERVER_FLAGS[@]}" "\$@"
+    else
+        "\$CHROME" "\${SERVER_FLAGS[@]}" "\$@"
+    fi
     exit \$?
 else
-    "\$CHROME" "\${SERVER_FLAGS[@]}" "\$@" 2>>"\$LOGFILE"
+    if [ -n "\$RUNNER" ]; then
+        \$RUNNER "\$CHROME" "\${SERVER_FLAGS[@]}" "\$@" 2>>"\$LOGFILE"
+    else
+        "\$CHROME" "\${SERVER_FLAGS[@]}" "\$@" 2>>"\$LOGFILE"
+    fi
     rc=\$?
     [ \$rc -ne 0 ] && echo "[chromium-console] exited \$rc; детали: \$LOGFILE (или --verbose)" >&2
     exit \$rc
