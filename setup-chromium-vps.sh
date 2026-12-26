@@ -161,33 +161,53 @@ ensure_dbus() {
     # чтобы он был доступен в новых шеллах (и в chromium-console).
     local sess_dir="/run/chromium-dbus"
     mkdir -p "$sess_dir"
-    if [ ! -f "$sess_dir/session_bus_address" ]; then
-        log "Запуск сессионной dbus-daemon..."
-        # dbus-launch печатает переменные окружения
-        if command -v dbus-launch >/dev/null 2>&1; then
-            local out
-            out="$(dbus-launch --sh-syntax 2>/dev/null || true)"
-            if [ -n "$out" ]; then
-                local addr pid
-                addr="$(printf '%s\n' "$out" | sed -n "s/^DBUS_SESSION_BUS_ADDRESS='\(.*\)'; export.*$/\1/p")"
-                pid="$(printf '%s\n' "$out"  | sed -n 's/^DBUS_SESSION_BUS_PID=\([0-9]*\);.*$/\1/p')"
-                [ -n "$addr" ] && echo "$addr" > "$sess_dir/session_bus_address"
-                [ -n "$pid" ]  && echo "$pid"  > "$sess_dir/session_bus_pid"
+
+    # Запускаем сессионную шину, только если её ещё нет (проверяем валидность адреса).
+    start_session_bus() {
+        command -v dbus-launch >/dev/null 2>&1 || return 1
+        local out addr pid
+        out="$(dbus-launch --sh-syntax 2>/dev/null || true)"
+        [ -n "$out" ] || return 1
+        addr="$(printf '%s\n' "$out" | sed -n "s/^DBUS_SESSION_BUS_ADDRESS='\(.*\)'; export.*$/\1/p")"
+        pid="$(printf '%s\n' "$out"  | sed -n 's/^DBUS_SESSION_BUS_PID=\([0-9]*\);.*$/\1/p')"
+        [ -n "$addr" ] || return 1
+        echo "$addr" > "$sess_dir/session_bus_address"
+        [ -n "$pid" ] && echo "$pid" > "$sess_dir/session_bus_pid"
+        export DBUS_SESSION_BUS_ADDRESS="$addr"
+        return 0
+    }
+
+    local need_start=1
+    if [ -f "$sess_dir/session_bus_address" ]; then
+        local cached
+        cached="$(cat "$sess_dir/session_bus_address")"
+        # Проверяем, что адрес валидный и шина отвечает
+        if [ -n "$cached" ] && command -v dbus-send >/dev/null 2>&1; then
+            if DBUS_SESSION_BUS_ADDRESS="$cached" dbus-send --session \
+                   --dest=org.freedesktop.DBus --type=method_call \
+                   --print-reply /org/freedesktop/DBus org.freedesktop.DBus.ListNames \
+                   >/dev/null 2>&1; then
+                need_start=0
             fi
+        elif [ -n "$cached" ]; then
+            need_start=0
         fi
+    fi
+
+    if [ "$need_start" -eq 1 ]; then
+        log "Запуск сессионной dbus-daemon..."
+        start_session_bus || warn "Не удалось запустить сессионную dbus — Chromium будет шуметь в лог."
     fi
 
     # /etc/profile.d подхватывается новыми login-шеллами; source-им прямо тут
     cat > "$DBUS_ENV_FILE" <<'EOF'
 # Автогенерируется setup-chromium-vps.sh — адрес сессионной dbus-шины для Chromium.
 if [ -f /run/chromium-dbus/session_bus_address ]; then
-    export DBUS_SESSION_BUS_ADDRESS="$(cat /run/chromium-dbus/session_bus_address)"
+    addr="$(cat /run/chromium-dbus/session_bus_address)"
+    [ -n "$addr" ] && export DBUS_SESSION_BUS_ADDRESS="$addr"
 fi
 EOF
     chmod +x "$DBUS_ENV_FILE"
-    # применяем в текущем окружении
-    [ -f /run/chromium-dbus/session_bus_address ] && \
-        export DBUS_SESSION_BUS_ADDRESS="$(cat /run/chromium-dbus/session_bus_address)" || true
 }
 
 # ---------------------- Обёртка chromium-console ----------------------
@@ -201,33 +221,81 @@ install_wrapper() {
 #!/usr/bin/env bash
 # chromium-console — запуск Chromium на VPS без физического монитора.
 # Использует виртуальный дисплей через Xvfb, если нет реального \$DISPLAY.
+# Шум dbus/предупреждения Chromium пишется в /tmp/chromium-console.log,
+# в консоль попадает только явный вывод (DOM, скриншоты и т.д.).
 #
 # Примеры:
 #   chromium-console https://example.com
 #   chromium-console --headless --dump-dom https://example.com
 #   chromium-console --headless --screenshot=/tmp/shot.png --window-size=1280,800 https://example.com
+#   chromium-console --verbose https://example.com   # показывать stderr Chromium
 
 CHROME="${chrome_bin}"
+LOGFILE="\${CHROMIUM_CONSOLE_LOG:-/tmp/chromium-console.log}"
+VERBOSE=0
+for a in "\$@"; do
+    case "\$a" in
+        --verbose|-v) VERBOSE=1; shift;;
+    esac
+done
 
-# Подхватываем адрес сессионной dbus-шины (борьба со спамом dbus-ошибок).
-if [ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -f /run/chromium-dbus/session_bus_address ]; then
-    export DBUS_SESSION_BUS_ADDRESS="\$(cat /run/chromium-dbus/session_bus_address)"
-fi
+# --- Сессионная dbus-шина (борьба со спамом "Failed to connect to the bus") ---
+ensure_dbus_session() {
+    # Если адрес уже задан и валиден — выходим
+    if [ -n "\${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+        return 0
+    fi
+    # Берём сохранённый адрес, если шина жива
+    if [ -f /run/chromium-dbus/session_bus_address ]; then
+        local addr
+        addr="\$(cat /run/chromium-dbus/session_bus_address 2>/dev/null)"
+        if [ -n "\$addr" ]; then
+            export DBUS_SESSION_BUS_ADDRESS="\$addr"
+            return 0
+        fi
+    fi
+    # Иначе поднимаем новую сессионную шину прямо сейчас
+    if command -v dbus-launch >/dev/null 2>&1; then
+        local out
+        out="\$(dbus-launch --sh-syntax 2>/dev/null || true)"
+        if [ -n "\$out" ]; then
+            local a p
+            a="\$(printf '%s\n' "\$out" | sed -n "s/^DBUS_SESSION_BUS_ADDRESS='\(.*\)'; export.*\$/\1/p")"
+            p="\$(printf '%s\n' "\$out" | sed -n 's/^DBUS_SESSION_BUS_PID=\([0-9]*\);.*\$/\1/p')"
+            if [ -n "\$a" ]; then
+                export DBUS_SESSION_BUS_ADDRESS="\$a"
+                mkdir -p /run/chromium-dbus
+                echo "\$a" > /run/chromium-dbus/session_bus_address
+                [ -n "\$p" ] && echo "\$p" > /run/chromium-dbus/session_bus_pid
+                return 0
+            fi
+        fi
+    fi
+    return 0
+}
+ensure_dbus_session
 
 NEEDS_XVFB=0
-
 # Если уже есть DISPLAY и X-сервер отвечает — не запускаем Xvfb
 if [ -z "\${DISPLAY:-}" ]; then
     NEEDS_XVFB=1
 fi
 
-# Флаги для серверного окружения (стабильность без GUI)
+# Флаги для серверного окружения (стабильность без GUI + меньше шума)
 SERVER_FLAGS=(
     --no-sandbox
     --disable-gpu
     --disable-dev-shm-usage
     --disable-software-rasterizer
     --disable-features=DefaultOSPasswordStorage
+    --password-store=basic
+    --disable-extensions
+    --disable-background-networking
+    --disable-sync
+    --disable-translate
+    --disable-default-apps
+    --no-first-run
+    --disable-breakpad
 )
 
 XVFB_PID=""
@@ -248,7 +316,7 @@ if [ "\$NEEDS_XVFB" -eq 1 ]; then
     done
     DISPLAY_NUM="\${DISPLAY_NUM:-99}"
     export DISPLAY=":\$DISPLAY_NUM"
-    Xvfb "\$DISPLAY" -screen 0 1280x800x24 -ac +extension RANDR >/tmp/xvfb-chromium.log 2>&1 &
+    Xvfb "\$DISPLAY" -screen 0 1280x800x24 -ac +extension RANDR >>"\$LOGFILE" 2>&1 &
     XVFB_PID=\$!
     # даём Xvfb время подняться
     for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -257,9 +325,16 @@ if [ "\$NEEDS_XVFB" -eq 1 ]; then
     done
 fi
 
-"\$CHROME" "\${SERVER_FLAGS[@]}" "\$@"
-rc=\$?
-exit \$rc
+# Шум Chromium (dbus и пр.) отправляем в лог; stdout браузера — в консоль.
+if [ "\$VERBOSE" -eq 1 ]; then
+    "\$CHROME" "\${SERVER_FLAGS[@]}" "\$@"
+    exit \$?
+else
+    "\$CHROME" "\${SERVER_FLAGS[@]}" "\$@" 2>>"\$LOGFILE"
+    rc=\$?
+    [ \$rc -ne 0 ] && echo "[chromium-console] exited \$rc; детали: \$LOGFILE (или --verbose)" >&2
+    exit \$rc
+fi
 EOF
     chmod +x "$WRAPPER"
 }
@@ -282,11 +357,12 @@ main() {
     printf "  ${C_C}chromium-console https://example.com${C_N}\n"
     printf "  ${C_C}chromium-console --headless --dump-dom https://example.com${C_N}\n"
     printf "  ${C_C}chromium-console --headless --screenshot=/tmp/shot.png --window-size=1280,800 https://example.com${C_N}\n"
+    printf "  ${C_C}chromium-console --verbose https://example.com${C_N}   (показывать stderr Chromium)\n"
     echo
     printf "  Версия: "; "$CHROME_BIN" --version 2>/dev/null || true
     echo
-    warn "Если dbus-ошибки остались — перелогиньтесь (чтобы подхватился"
-    warn "DBUS_SESSION_BUS_ADDRESS из /etc/profile.d) или запустите новый shell."
+    warn "Шум Chromium (dbus/предупреждения) пишется в /tmp/chromium-console.log."
+    warn "Чтобы видеть его прямо в консоли — добавьте флаг --verbose."
     echo
 }
 
