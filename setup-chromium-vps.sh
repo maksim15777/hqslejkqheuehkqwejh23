@@ -170,12 +170,12 @@ install_novnc() {
         set +e
         if command -v curl >/dev/null 2>&1; then
             curl -fsSL --connect-timeout 15 --max-time 60 \
-                 https://github.com/novnc/noVNC/archive/refs/tags/v1.11.0.tar.gz \
+                 https://github.com/novnc/noVNC/archive/refs/tags/v1.7.0.tar.gz \
                  -o "$tmpdir/novnc.tar.gz"
         elif command -v wget >/dev/null 2>&1; then
             wget -q --timeout=60 \
                  -O "$tmpdir/novnc.tar.gz" \
-                 https://github.com/novnc/noVNC/archive/refs/tags/v1.11.0.tar.gz
+                 https://github.com/novnc/noVNC/archive/refs/tags/v1.7.0.tar.gz
         fi
         local dl_rc=$?
         set -e
@@ -187,7 +187,7 @@ install_novnc() {
             log "noVNC установлен в $NOVNC_DIR"
         else
             warn "Не удалось скачать noVNC (нет сети/блокировка github?)."
-            warn "Попробуйте: wget -qO- https://github.com/novnc/noVNC/archive/refs/tags/v1.11.0.tar.gz | tar -xz -C $NOVNC_DIR --strip-components=1"
+            warn "Попробуйте: wget -qO- https://github.com/novnc/noVNC/archive/refs/tags/v1.7.0.tar.gz | tar -xz -C $NOVNC_DIR --strip-components=1"
         fi
         rm -rf "$tmpdir"
     else
