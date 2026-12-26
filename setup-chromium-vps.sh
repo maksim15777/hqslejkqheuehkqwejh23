@@ -10,9 +10,10 @@
 #   1. Ставит chromium (или chromium-browser / google-chrome).
 #   2. Ставит Xvfb (виртуальный фреймбуфер) — браузер работает без монитора.
 #   3. Ставит шрифты и X11/графические библиотеки, чтобы страницы рендерились.
-#   4. Создаёт команду-обёртку `chromium-console`, которая запускает браузер
+#   4. Поднимает системную и сессионную dbus-шину (иначе Chromium спамит
+#      ошибками "Failed to connect to the bus").
+#   5. Создаёт команду-обёртку `chromium-console`, которая запускает браузер
 #      на виртуальном дисплее с нужными флагами для сервера.
-#   5. (Опционально) включает headless-режим флагом --headless.
 #
 # Использование:
 #   sudo bash setup-chromium-vps.sh
@@ -107,7 +108,7 @@ install_pkgs() {
                 font-noto font-dejavu font-liberation \
                 nss freetype harfbuzz ttf-freefont \
                 cups-libs mesa-dri-gallium mesa-gbm \
-                dbus
+                dbus dbus-x11
             ;;
         arch)
             pacman -Syu --noconfirm --needed \
@@ -141,6 +142,54 @@ find_chromium() {
     return 1
 }
 
+# ---------------------- dbus: системная + сессионная шина ----------------------
+# Chromium на сервере спамит "Failed to connect to the bus", если нет
+# DBUS_SESSION_BUS_ADDRESS. Поднимаем системную шину и храним сессионную.
+DBUS_ENV_FILE="/etc/profile.d/chromium-dbus.sh"
+
+ensure_dbus() {
+    # Системная шина
+    if ! pgrep -x dbus-daemon >/dev/null 2>&1; then
+        if command -v dbus-daemon >/dev/null 2>&1; then
+            log "Запуск системной dbus-daemon..."
+            mkdir -p /run/dbus /var/run/dbus
+            dbus-daemon --system --fork 2>/dev/null || true
+        fi
+    fi
+
+    # Сессионная шина — запускаем один раз и сохраняем адрес в profile.d,
+    # чтобы он был доступен в новых шеллах (и в chromium-console).
+    local sess_dir="/run/chromium-dbus"
+    mkdir -p "$sess_dir"
+    if [ ! -f "$sess_dir/session_bus_address" ]; then
+        log "Запуск сессионной dbus-daemon..."
+        # dbus-launch печатает переменные окружения
+        if command -v dbus-launch >/dev/null 2>&1; then
+            local out
+            out="$(dbus-launch --sh-syntax 2>/dev/null || true)"
+            if [ -n "$out" ]; then
+                local addr pid
+                addr="$(printf '%s\n' "$out" | sed -n "s/^DBUS_SESSION_BUS_ADDRESS='\(.*\)'; export.*$/\1/p")"
+                pid="$(printf '%s\n' "$out"  | sed -n 's/^DBUS_SESSION_BUS_PID=\([0-9]*\);.*$/\1/p')"
+                [ -n "$addr" ] && echo "$addr" > "$sess_dir/session_bus_address"
+                [ -n "$pid" ]  && echo "$pid"  > "$sess_dir/session_bus_pid"
+            fi
+        fi
+    fi
+
+    # /etc/profile.d подхватывается новыми login-шеллами; source-им прямо тут
+    cat > "$DBUS_ENV_FILE" <<'EOF'
+# Автогенерируется setup-chromium-vps.sh — адрес сессионной dbus-шины для Chromium.
+if [ -f /run/chromium-dbus/session_bus_address ]; then
+    export DBUS_SESSION_BUS_ADDRESS="$(cat /run/chromium-dbus/session_bus_address)"
+fi
+EOF
+    chmod +x "$DBUS_ENV_FILE"
+    # применяем в текущем окружении
+    [ -f /run/chromium-dbus/session_bus_address ] && \
+        export DBUS_SESSION_BUS_ADDRESS="$(cat /run/chromium-dbus/session_bus_address)" || true
+}
+
 # ---------------------- Обёртка chromium-console ----------------------
 WRAPPER="/usr/local/bin/chromium-console"
 
@@ -159,6 +208,12 @@ install_wrapper() {
 #   chromium-console --headless --screenshot=/tmp/shot.png --window-size=1280,800 https://example.com
 
 CHROME="${chrome_bin}"
+
+# Подхватываем адрес сессионной dbus-шины (борьба со спамом dbus-ошибок).
+if [ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -f /run/chromium-dbus/session_bus_address ]; then
+    export DBUS_SESSION_BUS_ADDRESS="\$(cat /run/chromium-dbus/session_bus_address)"
+fi
+
 NEEDS_XVFB=0
 
 # Если уже есть DISPLAY и X-сервер отвечает — не запускаем Xvfb
@@ -172,11 +227,21 @@ SERVER_FLAGS=(
     --disable-gpu
     --disable-dev-shm-usage
     --disable-software-rasterizer
+    --disable-features=DefaultOSPasswordStorage
 )
+
+XVFB_PID=""
+cleanup() {
+    if [ -n "\$XVFB_PID" ]; then
+        kill "\$XVFB_PID" 2>/dev/null || true
+        wait "\$XVFB_PID" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT INT TERM
 
 if [ "\$NEEDS_XVFB" -eq 1 ]; then
     # Подбираем свободный номер дисплея
-    for d in 99 98 97 96 95; do
+    for d in 99 98 97 96 95 94 93 92 91 90; do
         if ! [ -e /tmp/.X\$d-lock ]; then
             DISPLAY_NUM=\$d; break
         fi
@@ -190,24 +255,13 @@ if [ "\$NEEDS_XVFB" -eq 1 ]; then
         [ -e /tmp/.X\$DISPLAY_NUM-lock ] && break
         sleep 0.2
     done
-    trap 'kill \$XVFB_PID 2>/dev/null || true' EXIT INT TERM
 fi
 
-exec "\$CHROME" "\${SERVER_FLAGS[@]}" "\$@"
+"\$CHROME" "\${SERVER_FLAGS[@]}" "\$@"
+rc=\$?
+exit \$rc
 EOF
     chmod +x "$WRAPPER"
-}
-
-# ---------------------- Проверка dbus ----------------------
-ensure_dbus() {
-    if ! pgrep -x dbus-daemon >/dev/null 2>&1; then
-        if command -v dbus-daemon >/dev/null 2>&1; then
-            log "Запуск dbus-daemon (нужен chromium)..."
-            mkdir -p /run/dbus
-            dbus-daemon --system --fork 2>/dev/null || \
-                dbus-daemon --session --fork 2>/dev/null || true
-        fi
-    fi
 }
 
 # ---------------------- Main ----------------------
@@ -230,6 +284,9 @@ main() {
     printf "  ${C_C}chromium-console --headless --screenshot=/tmp/shot.png --window-size=1280,800 https://example.com${C_N}\n"
     echo
     printf "  Версия: "; "$CHROME_BIN" --version 2>/dev/null || true
+    echo
+    warn "Если dbus-ошибки остались — перелогиньтесь (чтобы подхватился"
+    warn "DBUS_SESSION_BUS_ADDRESS из /etc/profile.d) или запустите новый shell."
     echo
 }
 
