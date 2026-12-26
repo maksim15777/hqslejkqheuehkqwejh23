@@ -165,21 +165,29 @@ install_novnc() {
         mkdir -p "$NOVNC_DIR"
         local tmpdir
         tmpdir="$(mktemp -d)"
+        # Временно отключаем set -e: сетевые вызовы могут падать,
+        # но это не должно валить весь скрипт.
+        set +e
         if command -v curl >/dev/null 2>&1; then
-            curl -fsSL https://github.com/novnc/noVNC/archive/refs/tags/v1.11.0.tar.gz \
-                 -o "$tmpdir/novnc.tar.gz" 2>/dev/null
-        else
-            wget -qO "$tmpdir/novnc.tar.gz" \
-                 https://github.com/novnc/noVNC/archive/refs/tags/v1.11.0.tar.gz 2>/dev/null
+            curl -fsSL --connect-timeout 15 --max-time 60 \
+                 https://github.com/novnc/noVNC/archive/refs/tags/v1.11.0.tar.gz \
+                 -o "$tmpdir/novnc.tar.gz"
+        elif command -v wget >/dev/null 2>&1; then
+            wget -q --timeout=60 \
+                 -O "$tmpdir/novnc.tar.gz" \
+                 https://github.com/novnc/noVNC/archive/refs/tags/v1.11.0.tar.gz
         fi
-        if [ -s "$tmpdir/novnc.tar.gz" ]; then
+        local dl_rc=$?
+        set -e
+        if [ "$dl_rc" -eq 0 ] && [ -s "$tmpdir/novnc.tar.gz" ]; then
             tar -xzf "$tmpdir/novnc.tar.gz" -C "$tmpdir"
             cp -a "$tmpdir"/noVNC-*/. "$NOVNC_DIR/"
             # делаем vnc.html стартовой страницей
             [ -f "$NOVNC_DIR/vnc.html" ] && cp "$NOVNC_DIR/vnc.html" "$NOVNC_DIR/index.html" 2>/dev/null || true
             log "noVNC установлен в $NOVNC_DIR"
         else
-            warn "Не удалось скачать noVNC (нет сети?). chromium-vnc будет недоступен."
+            warn "Не удалось скачать noVNC (нет сети/блокировка github?)."
+            warn "Попробуйте: wget -qO- https://github.com/novnc/noVNC/archive/refs/tags/v1.11.0.tar.gz | tar -xz -C $NOVNC_DIR --strip-components=1"
         fi
         rm -rf "$tmpdir"
     else
