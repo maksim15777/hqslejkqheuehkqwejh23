@@ -535,6 +535,10 @@ sleep 0.5
 # Узнаём внешний IP для подсказки
 EXT_IP="\$(curl -fsSL ifconfig.me 2>/dev/null || hostname -I 2>/dev/null | awk '{print \$1}')"
 [ -z "\$EXT_IP" ] && EXT_IP="ВАШ-VPS-IP"
+# IPv6-адрес нужно брать в квадратные скобки для URL
+if printf '%s' "\$EXT_IP" | grep -q ':'; then
+    EXT_IP="[\$EXT_IP]"
+fi
 
 echo
 log2 "Готово. Откройте в браузере:"
